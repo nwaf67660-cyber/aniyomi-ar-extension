@@ -85,22 +85,28 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
     // ============================== Episodes ==============================
     override fun episodeListSelector() = "div.epAll a"
 
+    private val seasonIdRegex by lazy { Regex("""[?&]p=(\d+)""") }
+
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
-        val seasons = document.select("div#seasonList div.seasonDiv")
+        val seasons = document.select("div.seasonDiv").toList()
+        Log.d("FASELHD", "seasons: ${seasons.size} -> ${seasons.map { it.attr("onclick") }}")
 
         if (seasons.isEmpty()) return parseSeason(document).reversed()
 
-        // جلب المواسم بالتوازي مع المحافظة على ترتيبها
-        return seasons.toList().parallelFlatMapBlocking { season ->
-            if (season.hasClass("active")) {
-                parseSeason(document)
-            } else {
-                val id = season.attr("onclick")
-                    .substringAfterLast("=").substringBeforeLast("'")
-                parseSeason(client.newCall(GET("$baseUrl/?p=$id", headers)).execute().asJsoup())
+        // دفعات من موسمين حتى لا تتراكم الطلبات على Cloudflare
+        return seasons.chunked(2).flatMap { chunk ->
+            chunk.parallelFlatMapBlocking { season ->
+                val id = seasonIdRegex.find(season.attr("onclick"))?.groupValues?.get(1)
+                when {
+                    season.hasClass("active") -> parseSeason(document)
+                    id != null -> parseSeason(
+                        client.newCall(GET("$baseUrl/?p=$id", headers)).execute().asJsoup(),
+                    )
+                    else -> emptyList()
+                }
             }
-        }.reversed()
+        }.distinctBy { it.url }.reversed()
     }
 
     private fun parseSeason(document: Document): List<SEpisode> =
