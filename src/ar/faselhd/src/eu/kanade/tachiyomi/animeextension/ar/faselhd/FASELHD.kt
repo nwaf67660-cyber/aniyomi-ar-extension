@@ -28,7 +28,6 @@ import org.jsoup.nodes.Element
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 
 class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
@@ -57,11 +56,6 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
             response
         }
         .build()
-
-    // مهلة حتى لا يعلق التشغيل بسبب سيرفر بطيء
-    private val videoClient by lazy {
-        client.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
-    }
 
     private val playlistUtils by lazy { PlaylistUtils(client, headers) }
 
@@ -161,13 +155,15 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
         return response.asJsoup().select(videoListSelector()).parallelCatchingFlatMapBlocking { element ->
             val url = onClickRegex.find(element.attr("onclick"))?.groupValues?.get(1)
                 ?: return@parallelCatchingFlatMapBlocking emptyList()
-            val doc = videoClient.newCall(GET(url, headers)).execute().asJsoup()
+            val doc = client.newCall(GET(url, headers)).execute().asJsoup()
             val data = doc.selectFirst("script:containsData(video), script:containsData(mainPlayer)")
                 ?.data().orEmpty()
 
             // لا نفك التشويش إلا إذا لم يظهر الرابط مباشرة
             val playlist = videoRegex.find(data)?.value
                 ?: Deobfuscator.deobfuscateScript(data)?.let { videoRegex.find(it)?.value }
+
+            Log.d("FASELHD", "server: $url -> ${playlist ?: "no m3u8"}")
 
             playlist?.let {
                 playlistUtils.extractFromHls(if (it.startsWith("//")) "https:$it" else it)
