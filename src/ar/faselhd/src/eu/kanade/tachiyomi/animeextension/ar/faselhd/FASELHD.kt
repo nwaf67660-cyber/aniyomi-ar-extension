@@ -1,8 +1,15 @@
 package eu.kanade.tachiyomi.animeextension.ar.faselhd
 
+import android.annotation.SuppressLint
 import android.app.Application
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -28,6 +35,8 @@ import org.jsoup.nodes.Element
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
@@ -155,20 +164,67 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
         return response.asJsoup().select(videoListSelector()).parallelCatchingFlatMapBlocking { element ->
             val url = onClickRegex.find(element.attr("onclick"))?.groupValues?.get(1)
                 ?: return@parallelCatchingFlatMapBlocking emptyList()
-            val doc = client.newCall(GET(url, headers)).execute().asJsoup()
-            val data = doc.selectFirst("script:containsData(video), script:containsData(mainPlayer)")
-                ?.data().orEmpty()
+            // 1) الطريقة السريعة: استخراج الرابط من سكربت الصفحة
+            val direct = runCatching {
+                val doc = client.newCall(GET(url, headers)).execute().asJsoup()
+                val data = doc.selectFirst("script:containsData(video), script:containsData(mainPlayer)")
+                    ?.data().orEmpty()
+                val link = videoRegex.find(data)?.value
+                    ?: Deobfuscator.deobfuscateScript(data)?.let { videoRegex.find(it)?.value }
+                link?.let { extractVideos(it, url) }
+            }.getOrNull().orEmpty()
 
-            // لا نفك التشويش إلا إذا لم يظهر الرابط مباشرة
-            val playlist = videoRegex.find(data)?.value
-                ?: Deobfuscator.deobfuscateScript(data)?.let { videoRegex.find(it)?.value }
-
-            Log.d("FASELHD", "server: $url -> ${playlist ?: "no m3u8"}")
-
-            playlist?.let {
-                playlistUtils.extractFromHls(if (it.startsWith("//")) "https:$it" else it)
-            } ?: emptyList()
+            // 2) إذا فشلت: نشغل الصفحة في WebView ونلتقط طلب m3u8
+            direct.ifEmpty {
+                val link = sniffM3u8(url)
+                Log.d("FASELHD", "webview: $url -> ${link ?: "no m3u8"}")
+                link?.let { extractVideos(it, url) } ?: emptyList()
+            }
         }
+    }
+
+    private fun extractVideos(link: String, pageUrl: String): List<Video> {
+        val fullLink = if (link.startsWith("//")) "https:$link" else link
+        Log.d("FASELHD", "m3u8: $fullLink")
+        return playlistUtils.extractFromHls(fullLink, referer = pageUrl)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun sniffM3u8(pageUrl: String): String? {
+        val latch = CountDownLatch(1)
+        val handler = Handler(Looper.getMainLooper())
+        var webView: WebView? = null
+        var result: String? = null
+
+        handler.post {
+            val view = WebView(Injekt.get<Application>())
+            webView = view
+            view.settings.javaScriptEnabled = true
+            view.settings.domStorageEnabled = true
+            view.settings.mediaPlaybackRequiresUserGesture = false
+            headers["User-Agent"]?.let { view.settings.userAgentString = it }
+            view.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest,
+                ): WebResourceResponse? {
+                    val requestUrl = request.url.toString()
+                    if (requestUrl.contains(".m3u8")) {
+                        result = requestUrl
+                        latch.countDown()
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+            }
+            view.loadUrl(pageUrl, mapOf("Referer" to "$baseUrl/"))
+        }
+
+        latch.await(20, TimeUnit.SECONDS)
+        handler.post {
+            webView?.stopLoading()
+            webView?.destroy()
+        }
+        return result
     }
 
     override fun List<Video>.sort(): List<Video> {
