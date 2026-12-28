@@ -1,6 +1,6 @@
 ext {
-    extName = 'FASELHD'
-    extClass = '.FASELHD'
+    extName = 'FASELHD2'
+    extClass = '.FASELHD2'
     extVersionCode = 5
 }
 
