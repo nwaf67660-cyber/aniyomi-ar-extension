@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animeextension.ar.faselhd
 
 import android.app.Application
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
@@ -15,14 +16,17 @@ import eu.kanade.tachiyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.lib.synchrony.Deobfuscator
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
+import eu.kanade.tachiyomi.util.parallelCatchingFlatMapBlocking
+import eu.kanade.tachiyomi.util.parallelFlatMapBlocking
 import okhttp3.Headers
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.util.concurrent.TimeUnit
 
 class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
@@ -36,6 +40,22 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
     private val preferences: SharedPreferences by lazy {
         Injekt.get<Application>().getSharedPreferences("source_$id", 0x0000)
+    }
+
+    // سجل مؤقت لمعرفة سبب البطء (احذفه بعد التشخيص)
+    override val client = network.client.newBuilder()
+        .addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val start = System.currentTimeMillis()
+            val response = chain.proceed(request)
+            Log.d("FASELHD", "${response.code} ${System.currentTimeMillis() - start}ms ${request.url}")
+            response
+        }
+        .build()
+
+    // مهلة حتى لا يعلق التشغيل بسبب سيرفر بطيء
+    private val videoClient by lazy {
+        client.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
     }
 
     private val playlistUtils by lazy { PlaylistUtils(client, headers) }
@@ -53,8 +73,10 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
     override fun popularAnimeFromElement(element: Element): SAnime {
         val anime = SAnime.create()
         anime.setUrlWithoutDomain(element.attr("href"))
-        anime.title = element.select("div.imgdiv-class img").attr("alt")
-        anime.thumbnail_url = element.select("div.imgdiv-class img").attr("data-src")
+        element.select("div.imgdiv-class img").let {
+            anime.title = it.attr("alt")
+            anime.thumbnail_url = it.attr("data-src")
+        }
         return anime
     }
 
@@ -63,71 +85,78 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
     // ============================== Episodes ==============================
     override fun episodeListSelector() = "div.epAll a"
 
-    private fun seasonsNextPageSelector(seasonNumber: Int) =
-        "div#seasonList div.col-xl-2:nth-child($seasonNumber)" // "div.List--Seasons--Episodes > a:nth-child($seasonNumber)"
+    private val seasonIdRegex by lazy { Regex("""[?&]p=(\d+)""") }
 
     override fun episodeListParse(response: Response): List<SEpisode> {
-        val episodes = mutableListOf<SEpisode>()
-        var seasonNumber = 1
-        fun episodeExtract(element: Element): SEpisode {
-            val episode = SEpisode.create()
-            episode.setUrlWithoutDomain(element.select("span#liskSh").text())
-            episode.name = "مشاهدة"
-            return episode
-        }
+        val document = response.asJsoup()
+        val seasons = document.select("div.seasonDiv").toList()
+        Log.d("FASELHD", "seasons: ${seasons.size} -> ${seasons.map { it.attr("onclick") }}")
 
-        fun addEpisodes(document: Document) {
-            if (document.select(episodeListSelector()).isNullOrEmpty()) {
-                document.select("div.shortLink").map { episodes.add(episodeExtract(it)) }
-            } else {
-                document.select(episodeListSelector()).map { episodes.add(episodeFromElement(it)) }
-                document.selectFirst(seasonsNextPageSelector(seasonNumber))?.let {
-                    seasonNumber++
-                    addEpisodes(
-                        client.newCall(
-                            GET(
-                                "$baseUrl/?p=" + it.select("div.seasonDiv")
-                                    .attr("onclick").substringAfterLast("=")
-                                    .substringBeforeLast("'"),
-                                headers,
-                            ),
-                        ).execute().asJsoup(),
+        if (seasons.isEmpty()) return parseSeason(document).reversed()
+
+        // دفعات من موسمين حتى لا تتراكم الطلبات على Cloudflare
+        return seasons.chunked(2).flatMap { chunk ->
+            chunk.parallelFlatMapBlocking { season ->
+                val id = seasonIdRegex.find(season.attr("onclick"))?.groupValues?.get(1)
+                when {
+                    season.hasClass("active") -> parseSeason(document)
+                    id != null -> parseSeason(
+                        client.newCall(GET("$baseUrl/?p=$id", headers)).execute().asJsoup(),
                     )
+                    else -> emptyList()
+                }
+            }
+        }.distinctBy { it.url }.reversed()
+    }
+
+    private fun parseSeason(document: Document): List<SEpisode> =
+        document.select(episodeListSelector()).map(::episodeFromElement).ifEmpty {
+            document.select("div.shortLink").map {
+                SEpisode.create().apply {
+                    setUrlWithoutDomain(it.select("span#liskSh").text())
+                    name = "مشاهدة"
                 }
             }
         }
 
-        addEpisodes(response.asJsoup())
-        return episodes.reversed()
-    }
+    private val episodeNumberRegex by lazy { Regex("""\d+(\.\d+)?""") }
 
     override fun episodeFromElement(element: Element): SEpisode {
         val episode = SEpisode.create()
         episode.setUrlWithoutDomain(element.attr("abs:href"))
         episode.name = element.ownerDocument()!!.select("div.seasonDiv.active > div.title")
             .text() + " : " + element.text()
-        episode.episode_number = element.text().replace("الحلقة ", "").toFloat()
+        episode.episode_number = episodeNumberRegex.find(element.text())?.value?.toFloat() ?: 0F
         return episode
     }
 
     // ============================ Video Links =============================
+    override fun videoListSelector(): String = "li:contains(سيرفر)"
 
-    override fun videoListSelector() = throw UnsupportedOperationException()
+    private val videoRegex by lazy { Regex("""(https?:)?//[^"'\s]+\.m3u8[^"'\s]*""") }
+    private val onClickRegex by lazy { Regex("""['"](https?://[^'"]+)['"]""") }
 
     override fun videoListParse(response: Response): List<Video> {
-        val document = response.asJsoup()
-        val iframe = document.selectFirst("iframe")!!.attr("src")
-        val iframeDoc = client.newCall(GET(iframe)).execute().asJsoup()
-        val jsScript = iframeDoc.selectFirst("script:containsData(mainPlayer)")!!.data().let(Deobfuscator::deobfuscateScript)!!
-        val playUrl = jsScript.substringAfter("file").substringAfter("'").substringBefore("'")
-        return playlistUtils.extractFromHls(playUrl)
+        return response.asJsoup().select(videoListSelector()).parallelCatchingFlatMapBlocking { element ->
+            val url = onClickRegex.find(element.attr("onclick"))?.groupValues?.get(1)
+                ?: return@parallelCatchingFlatMapBlocking emptyList()
+            val doc = videoClient.newCall(GET(url, headers)).execute().asJsoup()
+            val data = doc.selectFirst("script:containsData(video), script:containsData(mainPlayer)")
+                ?.data().orEmpty()
+
+            // لا نفك التشويش إلا إذا لم يظهر الرابط مباشرة
+            val playlist = videoRegex.find(data)?.value
+                ?: Deobfuscator.deobfuscateScript(data)?.let { videoRegex.find(it)?.value }
+
+            playlist?.let {
+                playlistUtils.extractFromHls(if (it.startsWith("//")) "https:$it" else it)
+            } ?: emptyList()
+        }
     }
 
     override fun List<Video>.sort(): List<Video> {
         val quality = preferences.getString("preferred_quality", "1080")!!
-        return sortedWith(
-            compareBy { it.quality.contains(quality) },
-        ).reversed()
+        return sortedByDescending { it.quality.contains(quality) }
     }
 
     override fun videoFromElement(element: Element) = throw UnsupportedOperationException()
@@ -148,26 +177,30 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
     override fun searchAnimeSelector(): String = "div#postList div.col-xl-2 a"
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+        if (query.isNotBlank()) {
+            val url = "$baseUrl/page/$page".toHttpUrl().newBuilder()
+                .addQueryParameter("s", query)
+                .build()
+            return GET(url.toString(), headers)
+        }
+
         val filterList = if (filters.isEmpty()) getFilterList() else filters
         val sectionFilter = filterList.find { it is SectionFilter } as SectionFilter
         val categoryFilter = filterList.find { it is CategoryFilter } as CategoryFilter
         val genreFilter = filterList.find { it is GenreFilter } as GenreFilter
-        return if (query.isNotBlank()) {
-            GET("$baseUrl/page/$page?s=$query", headers)
+
+        val url = baseUrl.toHttpUrl().newBuilder()
+        if (sectionFilter.state != 0) {
+            url.addPathSegment(sectionFilter.toUriPart())
+        } else if (categoryFilter.state != 0) {
+            url.addPathSegment(categoryFilter.toUriPart())
+            url.addPathSegment(genreFilter.toUriPart().lowercase())
         } else {
-            val url = "$baseUrl/".toHttpUrlOrNull()!!.newBuilder()
-            if (sectionFilter.state != 0) {
-                url.addPathSegment(sectionFilter.toUriPart())
-            } else if (categoryFilter.state != 0) {
-                url.addPathSegment(categoryFilter.toUriPart())
-                url.addPathSegment(genreFilter.toUriPart().lowercase())
-            } else {
-                throw Exception("من فضلك اختر قسم او نوع")
-            }
-            url.addPathSegment("page")
-            url.addPathSegment("$page")
-            GET(url.toString(), headers)
+            throw Exception("من فضلك اختر قسم او نوع")
         }
+        url.addPathSegment("page")
+        url.addPathSegment("$page")
+        return GET(url.build().toString(), headers)
     }
 
     // =========================== Anime Details ============================
@@ -176,48 +209,32 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
         anime.title = document.select("meta[itemprop=name]").attr("content")
         anime.genre = document.select("span:contains(تصنيف) > a, span:contains(مستوى) > a")
             .joinToString(", ") { it.text() }
-        // anime.thumbnail_url = document.select("div.posterImg img.poster").attr("src")
-
         val cover = document.select("div.posterImg img.poster").attr("src")
-        anime.thumbnail_url = if (cover.isNullOrEmpty()) {
+        anime.thumbnail_url = cover.ifEmpty {
             document.select("div.col-xl-2 > div.seasonDiv:nth-child(1) > img").attr("data-src")
-        } else {
-            cover
         }
         anime.description = document.select("div.singleDesc").text()
-        anime.status = parseStatus(
-            document.select("span:contains(حالة)").text().replace("حالة ", "")
-                .replace("المسلسل : ", ""),
-        )
+        anime.status = parseStatus(document.select("span:contains(حالة)").text())
         return anime
     }
 
-    private fun parseStatus(statusString: String): Int {
-        return when (statusString) {
-            "مستمر" -> SAnime.ONGOING
-            else -> SAnime.COMPLETED
-        }
+    private fun parseStatus(status: String): Int = when {
+        status.contains("مستمر") -> SAnime.ONGOING
+        status.contains("مكتمل") -> SAnime.COMPLETED
+        else -> SAnime.UNKNOWN
     }
 
     // =============================== Latest ===============================
-    override fun latestUpdatesNextPageSelector(): String =
-        "ul.pagination li a.page-link:contains(›)"
+    override fun latestUpdatesNextPageSelector(): String = "ul.pagination li a.page-link:contains(›)"
 
-    override fun latestUpdatesFromElement(element: Element): SAnime {
-        val anime = SAnime.create()
-        anime.setUrlWithoutDomain(element.attr("href"))
-        anime.title = element.select("div.imgdiv-class img").attr("alt")
-        anime.thumbnail_url = element.select("div.imgdiv-class img").attr("data-src")
-        return anime
-    }
+    override fun latestUpdatesFromElement(element: Element): SAnime = popularAnimeFromElement(element)
 
     override fun latestUpdatesRequest(page: Int): Request =
         GET("$baseUrl/most_recent/page/$page", headers)
 
     override fun latestUpdatesSelector(): String = "div#postList div.col-xl-2 a"
 
-    // ============================ Filters =============================
-
+    // ============================== Filters ===============================
     override fun getFilterList() = AnimeFilterList(
         AnimeFilter.Header("هذا القسم يعمل لو كان البحث فارع"),
         SectionFilter(),
@@ -296,8 +313,7 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
         fun toUriPart() = vals[state].second
     }
 
-    // preferred quality settings
-
+    // ============================== Settings ==============================
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val videoQualityPref = ListPreference(screen.context).apply {
             key = "preferred_quality"
@@ -306,13 +322,6 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
             entryValues = arrayOf("1080", "720", "480", "360")
             setDefaultValue("1080")
             summary = "%s"
-
-            setOnPreferenceChangeListener { _, newValue ->
-                val selected = newValue as String
-                val index = findIndexOfValue(selected)
-                val entry = entryValues[index] as String
-                preferences.edit().putString(key, entry).commit()
-            }
         }
         screen.addPreference(videoQualityPref)
     }
