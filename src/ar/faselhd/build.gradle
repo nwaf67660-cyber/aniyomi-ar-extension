@@ -1,7 +1,7 @@
 ext {
-    extName = 'FASELHD2'
-    extClass = '.FASELHD2'
-    extVersionCode = 5
+    extName = 'FASELHD'
+    extClass = '.FASELHD'
+    extVersionCode = 6
 }
 
 apply from: "$rootDir/common.gradle"
