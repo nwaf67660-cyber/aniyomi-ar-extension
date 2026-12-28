@@ -18,8 +18,8 @@ import eu.kanade.tachiyomi.lib.synchrony.Deobfuscator
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
 import eu.kanade.tachiyomi.util.parallelCatchingFlatMapBlocking
-import eu.kanade.tachiyomi.util.parallelFlatMapBlocking
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
@@ -27,6 +27,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
@@ -98,20 +99,35 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
         if (seasons.isEmpty()) return parseSeason(document).reversed()
 
-        // دفعات من موسمين حتى لا تتراكم الطلبات على Cloudflare
-        return seasons.chunked(2).flatMap { chunk ->
-            chunk.parallelFlatMapBlocking { season ->
-                val url = seasonUrlRegex.find(season.attr("onclick"))?.groupValues?.get(1)
-                when {
-                    season.hasClass("active") -> parseSeason(document)
-                    url != null -> {
-                        val fullUrl = response.request.url.resolve(url)!!.toString()
-                        parseSeason(client.newCall(GET(fullUrl, headers)).execute().asJsoup())
-                    }
-                    else -> emptyList()
-                }
+        // موسم بعد موسم بمهلة قصيرة حتى لا يشتد تحقق Cloudflare
+        return seasons.flatMap { season ->
+            val url = seasonUrlRegex.find(season.attr("onclick"))?.groupValues?.get(1)
+            when {
+                season.hasClass("active") -> parseSeason(document)
+                url != null -> parseSeason(fetchSeason(response.request.url, url))
+                else -> emptyList()
             }
         }.distinctBy { it.url }.reversed()
+    }
+
+    private fun fetchSeason(pageUrl: HttpUrl, seasonUrl: String): Document {
+        // نفس دومين الصفحة الحالية حتى تبقى جلسة Cloudflare نفسها
+        val url = pageUrl.newBuilder()
+            .encodedPath(pageUrl.resolve(seasonUrl)!!.encodedPath)
+            .query(null)
+            .build()
+            .toString()
+
+        var lastError: IOException? = null
+        repeat(3) { attempt ->
+            Thread.sleep(1000L + attempt * 2000L)
+            try {
+                return client.newCall(GET(url, headers)).execute().asJsoup()
+            } catch (e: IOException) {
+                lastError = e
+            }
+        }
+        throw lastError!!
     }
 
     private fun parseSeason(document: Document): List<SEpisode> =
