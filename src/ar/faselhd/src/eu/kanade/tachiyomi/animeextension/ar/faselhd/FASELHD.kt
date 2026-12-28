@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.animeextension.ar.faselhd
 import android.app.Application
 import android.content.SharedPreferences
 import android.util.Log
+import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
@@ -30,9 +31,12 @@ import java.util.concurrent.TimeUnit
 
 class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
-    override val name = "فاصل اعلاني2"
+    override val name = "فاصل اعلاني"
 
-    override val baseUrl = "https://www.faselhd.pro"
+    // الدومين يتغير باستمرار، لذلك يمكن تعديله من إعدادات المصدر
+    override val baseUrl by lazy {
+        preferences.getString("base_url", DEFAULT_BASE_URL)!!.trim().trimEnd('/')
+    }
 
     override val lang = "ar"
 
@@ -213,7 +217,12 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
         anime.thumbnail_url = cover.ifEmpty {
             document.select("div.col-xl-2 > div.seasonDiv:nth-child(1) > img").attr("data-src")
         }
-        anime.description = document.select("div.singleDesc").text()
+        // فحص مؤقت لبنية المواسم، يُرجع بعده إلى:
+        // anime.description = document.select("div.singleDesc").text()
+        anime.description = document.select("div.seasonDiv")
+            .joinToString("\n\n") { it.outerHtml() }
+            .ifEmpty { "لا يوجد seasonDiv" }
+            .take(4000)
         anime.status = parseStatus(document.select("span:contains(حالة)").text())
         return anime
     }
@@ -324,5 +333,17 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
             summary = "%s"
         }
         screen.addPreference(videoQualityPref)
+
+        val baseUrlPref = EditTextPreference(screen.context).apply {
+            key = "base_url"
+            title = "رابط الموقع"
+            summary = "أعد تشغيل التطبيق بعد التغيير"
+            setDefaultValue(DEFAULT_BASE_URL)
+        }
+        screen.addPreference(baseUrlPref)
+    }
+
+    companion object {
+        private const val DEFAULT_BASE_URL = "https://web12286x.faselhdx.one"
     }
 }
