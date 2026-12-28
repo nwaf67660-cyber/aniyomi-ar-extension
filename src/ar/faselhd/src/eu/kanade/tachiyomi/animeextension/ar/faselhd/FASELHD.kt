@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit
 
 class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
-    override val name = "فاصل اعلاني"
+    override val name = "فاصل اعلاني2"
 
     override val baseUrl = "https://www.faselhd.pro"
 
