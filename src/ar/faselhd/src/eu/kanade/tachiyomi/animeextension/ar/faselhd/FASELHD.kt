@@ -186,7 +186,17 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
     private fun extractVideos(link: String, pageUrl: String): List<Video> {
         val fullLink = if (link.startsWith("//")) "https:$link" else link
         Log.d("FASELHD", "m3u8: $fullLink")
-        return playlistUtils.extractFromHls(fullLink, referer = pageUrl)
+        return playlistUtils.extractFromHls(fullLink, referer = pageUrl).filter(::isPlayable)
+    }
+
+    // يستبعد السيرفر الخربان: لازم الرابط يرجع قائمة تشغيل صحيحة
+    private fun isPlayable(video: Video): Boolean {
+        val videoUrl = video.videoUrl ?: return false
+        return runCatching {
+            client.newCall(GET(videoUrl, video.headers ?: headers)).execute().use {
+                it.isSuccessful && it.body.string().trimStart().startsWith("#EXTM3U")
+            }
+        }.getOrDefault(false)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
