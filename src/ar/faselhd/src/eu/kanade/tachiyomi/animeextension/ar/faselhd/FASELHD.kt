@@ -89,24 +89,25 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
     // ============================== Episodes ==============================
     override fun episodeListSelector() = "div.epAll a"
 
-    private val seasonIdRegex by lazy { Regex("""[?&]p=(\d+)""") }
+    // onclick = "window.location.href = 'https://.../series/...'"
+    private val seasonUrlRegex by lazy { Regex("""href\s*=\s*['"]([^'"]+)['"]""") }
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
         val seasons = document.select("div.seasonDiv").toList()
-        Log.d("FASELHD", "seasons: ${seasons.size} -> ${seasons.map { it.attr("onclick") }}")
 
         if (seasons.isEmpty()) return parseSeason(document).reversed()
 
         // دفعات من موسمين حتى لا تتراكم الطلبات على Cloudflare
         return seasons.chunked(2).flatMap { chunk ->
             chunk.parallelFlatMapBlocking { season ->
-                val id = seasonIdRegex.find(season.attr("onclick"))?.groupValues?.get(1)
+                val url = seasonUrlRegex.find(season.attr("onclick"))?.groupValues?.get(1)
                 when {
                     season.hasClass("active") -> parseSeason(document)
-                    id != null -> parseSeason(
-                        client.newCall(GET("$baseUrl/?p=$id", headers)).execute().asJsoup(),
-                    )
+                    url != null -> {
+                        val fullUrl = response.request.url.resolve(url)!!.toString()
+                        parseSeason(client.newCall(GET(fullUrl, headers)).execute().asJsoup())
+                    }
                     else -> emptyList()
                 }
             }
@@ -217,12 +218,7 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
         anime.thumbnail_url = cover.ifEmpty {
             document.select("div.col-xl-2 > div.seasonDiv:nth-child(1) > img").attr("data-src")
         }
-        // فحص مؤقت لبنية المواسم، يُرجع بعده إلى:
-        // anime.description = document.select("div.singleDesc").text()
-        anime.description = document.select("div.seasonDiv")
-            .joinToString("\n\n") { it.outerHtml() }
-            .ifEmpty { "لا يوجد seasonDiv" }
-            .take(4000)
+        anime.description = document.select("div.singleDesc").text()
         anime.status = parseStatus(document.select("span:contains(حالة)").text())
         return anime
     }
@@ -344,6 +340,6 @@ class FASELHD : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
     }
 
     companion object {
-        private const val DEFAULT_BASE_URL = "https://web12286x.faselhdx.one"
+        private const val DEFAULT_BASE_URL = "https://web12286x.faselhdx.buzz"
     }
 }
